@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Hand-Tracked Particles</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<style>
+:root{color-scheme:dark}
+html,body{height:100%;margin:0;background:#04080d;color:#d6f6ff;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;overflow:hidden}
+#c{position:fixed;inset:0;width:100%;height:100%}
+#hud{position:fixed;top:10px;left:14px;font-size:13px;line-height:1.5;text-shadow:0 0 6px #000}
+#hud b{color:#4de3ff}
+#cambox{position:fixed;right:10px;bottom:10px;width:200px;aspect-ratio:4/3;border:1px solid rgba(77,227,255,.5);border-radius:10px;overflow:hidden;background:#000;transform:scaleX(-1)}
+#cambox video,#cambox canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+#start{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);padding:16px 28px;font-size:17px;border-radius:999px;border:1px solid #4de3ff;background:rgba(10,20,30,.85);color:#d6f6ff}
+#msg{position:fixed;left:14px;bottom:14px;font-size:12px;opacity:.85;max-width:60%}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud"><b>Hand-Tracked Particles</b><br>Current template: <span id="tpl">Sphere</span><br>Open hand = expand · Fist = squeeze<br>Pinch thumb + index = next shape</div>
+<div id="cambox"><video id="v" playsinline muted></video><canvas id="ov"></canvas></div>
+<button id="start">Start camera</button>
+<div id="msg">Allow camera access when asked. Everything runs in your browser; no video is uploaded.</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js"></script>
+<script>
+const cv=document.getElementById('c'),ctx=cv.getContext('2d');
+const ov=document.getElementById('ov'),octx=ov.getContext('2d');
+const vid=document.getElementById('v'),msg=document.getElementById('msg');
+let W,H,DPR;
+function resize(){DPR=Math.min(devicePixelRatio||1,2);W=innerWidth;H=innerHeight;cv.width=W*DPR;cv.height=H*DPR;ctx.setTransform(DPR,0,0,DPR,0,0)}
+addEventListener('resize',resize);resize();
+
+// ---------- particle templates ----------
+const N=2400,names=['Sphere','Heart','Ring','Fireworks'];
+function gen(k,i){
+  if(k===0){const g=Math.PI*(3-Math.sqrt(5)),y=1-2*(i+.5)/N,r=Math.sqrt(1-y*y),a=g*i;return[Math.cos(a)*r,y,Math.sin(a)*r]}
+  if(k===1){const t=Math.random()*6.2832,s=Math.pow(Math.random(),.3);
+    return[16*Math.pow(Math.sin(t),3)/17*s,(13*Math.cos(t)-5*Math.cos(2*t)-2*Math.cos(3*t)-Math.cos(4*t))/17*s,(Math.random()-.5)*.4]}
+  if(k===2){const a=Math.random()*6.2832,b=Math.random()*6.2832,R=.8,q=.17;
+    return[(R+q*Math.cos(b))*Math.cos(a),q*Math.sin(b),(R+q*Math.cos(b))*Math.sin(a)]}
+  const u=Math.random()*2-1,a=Math.random()*6.2832,s=Math.sqrt(1-u*u),d=Math.pow(Math.random(),.5);
+  return[s*Math.cos(a)*d,u*d,s*Math.sin(a)*d]
+}
+const T=[0,1,2,3].map(k=>Array.from({length:N},(_,i)=>gen(k,i)));
+const P=Array.from({length:N},()=>({x:Math.random()*innerWidth,y:Math.random()*innerHeight,h:Math.random()}));
+let tpl=0;
+function nextT(){tpl=(tpl+1)%4;document.getElementById('tpl').textContent=names[tpl]}
+addEventListener('keydown',e=>{if(e.key===' ')nextT()});
+
+// ---------- control state ----------
+let cx=.5,cy=.5,open=.7,tcx=.5,tcy=.5,topen=.7,lastSeen=0,pinched=false,lastSwitch=0,rot=0;
+function frame(t){
+  if(performance.now()-lastSeen>600){topen=.7+.12*Math.sin(t/900);tcx=.5;tcy=.5}
+  cx+=(tcx-cx)*.25;cy+=(tcy-cy)*.25;open+=(topen-open)*.18;rot+=.01;
+  ctx.globalCompositeOperation='source-over';
+  ctx.fillStyle='rgba(4,8,13,.3)';ctx.fillRect(0,0,W,H);
+  ctx.globalCompositeOperation='lighter';
+  const R=Math.min(W,H)*.28,sc=.2+open*1.5,ox=cx*W,oy=cy*H,cr=Math.cos(rot),sr=Math.sin(rot),tg=T[tpl];
+  const jit=open>.75?(open-.75)*60:0;
+  for(let i=0;i<N;i++){
+    const p=P[i],q=tg[i];
+    const x=q[0]*cr+q[2]*sr,z=-q[0]*sr+q[2]*cr,y=q[1],pp=1/(1-z*.25);
+    const tx=ox+x*R*sc*pp+(Math.random()-.5)*jit,ty=oy-y*R*sc*pp+(Math.random()-.5)*jit;
+    p.x+=(tx-p.x)*.1;p.y+=(ty-p.y)*.1;
+    ctx.fillStyle=`hsla(${185+p.h*25},95%,${60+z*12}%,${.35+.45*(z+1)/2})`;
+    const s=1.2+pp*.9;ctx.fillRect(p.x,p.y,s,s);
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// ---------- hand tracking ----------
+const CONN=[[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+const d=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
+function onResults(r){
+  ov.width=r.image.width;ov.height=r.image.height;
+  octx.clearRect(0,0,ov.width,ov.height);
+  const L=r.multiHandLandmarks&&r.multiHandLandmarks[0];
+  if(!L)return;
+  lastSeen=performance.now();
+  // draw skeleton on camera preview
+  octx.strokeStyle='#4de3ff';octx.lineWidth=3;
+  CONN.forEach(([a,b])=>{octx.beginPath();octx.moveTo(L[a].x*ov.width,L[a].y*ov.height);octx.lineTo(L[b].x*ov.width,L[b].y*ov.height);octx.stroke()});
+  octx.fillStyle='#fff';
+  L.forEach(p=>{octx.beginPath();octx.arc(p.x*ov.width,p.y*ov.height,3.5,0,6.2832);octx.fill()});
+  // openness: fingertip-to-wrist distance relative to palm size
+  const palm=d(L[0],L[9])||.1;
+  const avg=[8,12,16,20].reduce((s,i)=>s+d(L[i],L[0]),0)/4/palm;
+  topen=Math.max(0,Math.min(1,(avg-1.0)/1.0));
+  // position follows palm centre (mirrored so it feels natural)
+  tcx=1-L[9].x;tcy=L[9].y;
+  // pinch to change shape
+  const pin=d(L[4],L[8])/palm<.3;
+  if(pin&&!pinched&&performance.now()-lastSwitch>900){nextT();lastSwitch=performance.now()}
+  pinched=pin;
+}
+document.getElementById('start').onclick=async function(){
+  this.disabled=true;this.textContent='Loading…';
+  try{
+    if(typeof Hands==='undefined')throw new Error('could not load the hand-tracking library (check internet)');
+    const stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user',width:640,height:480},audio:false});
+    vid.srcObject=stream;await vid.play();
+    const hands=new Hands({locateFile:f=>'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/'+f});
+    hands.setOptions({maxNumHands:1,modelComplexity:1,minDetectionConfidence:.6,minTrackingConfidence:.5});
+    hands.onResults(onResults);
+    await hands.initialize();
+    this.style.display='none';msg.textContent='Show your hand to the camera.';
+    (async function loop(){if(vid.readyState>=2)await hands.send({image:vid});requestAnimationFrame(loop)})();
+  }catch(e){
+    msg.textContent='Camera/tracking failed: '+(e.message||e.name)+'. Open this file over https or localhost in Chrome and allow the camera.';
+    this.disabled=false;this.textContent='Try again';
+  }
+};
+</script>
+</body>
+</html>
