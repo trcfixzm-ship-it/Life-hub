@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "Personal Life: Screen Limits",
+  "version": "1.0.0",
+  "description": "Tracks time on distracting sites and enforces the limits you set in your Personal Life API.",
+  "permissions": ["tabs", "storage", "alarms", "notifications", "idle"],
+  "optional_host_permissions": ["https://*/*", "http://*/*"],
+  "background": { "service_worker": "background.js" },
+  "options_page": "options.html",
+  "web_accessible_resources": [{ "resources": ["blocked.html"], "matches": ["<all_urls>"] }]
+}
