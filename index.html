@@ -140,6 +140,198 @@ function renderAll(){renderFeeds();renderNetwork();renderChecklist();renderTasks
 function initTouchFallback(){document.getElementById("expandTouch").onclick=()=>{handOpen=1;gesture="Touch open-palm fallback";document.getElementById("gesture").textContent=gesture};document.getElementById("contractTouch").onclick=()=>{handOpen=.08;gesture="Touch fist fallback";document.getElementById("gesture").textContent=gesture;if(!audio.paused)audio.pause()};document.getElementById("sizeTouch").oninput=e=>handOpen=Number(e.target.value)/100}
 function initBackupImport(){document.getElementById("importBackup").onchange=async e=>{const file=e.target.files?.[0];if(!file)return;try{state=normalizeState(JSON.parse(await file.text()));saveState();applySettings();renderAll();document.getElementById("backupStatus").textContent="Backup restored locally."}catch(err){document.getElementById("backupStatus").textContent="Import failed: "+err.message}}}
 function init(){initNav();initMusic();bind();initTouchFallback();initBackupImport();renderAll();drawStatusPanel();resize();addEventListener("resize",()=>{resize();drawChart("trafficChart");drawChart("trafficChart2")});addEventListener("online",drawStatusPanel);addEventListener("offline",drawStatusPanel);drawChart("trafficChart");drawChart("trafficChart2");requestAnimationFrame(drawParticles);requestAnimationFrame(drawMatrix);animate();startBoot();setInterval(()=>{drawChart("trafficChart");drawChart("trafficChart2")},1400);document.getElementById("player").classList.add("collapsed")}
+const baseApplySettings=applySettings,baseSaveState=saveState,baseStopCamera=stopCamera;
+Object.assign(defaults,{quality:"Medium",swipeSensitivity:.12,swipeCooldown:600,continuousScroll:true});
+state={...defaults,...state};
+const QUALITY_COUNTS={Low:180,Medium:420,High:800};
+let particleCtx=null,overlayCtx=null,particlePositions=new Float32Array(0),shapeBuffers=[],particleCount=0,currentQuality=null;
+let renderFrames=0,renderFpsStart=0,lastGlowUpdate=0,lastUiFrame=0,lastClockUpdate=0,lastStatusUpdate=0,continuousScrollDirection=0;
+let historyIndex=0,historyCount=0,lastSwipeAt=-Infinity,lastSwipeLabel="",lastSwipeDisplayUntil=0,swipeArmed=true,settledFrames=0,trackingBusy=false;
+const HISTORY_SIZE=8,historyPalmX=new Float32Array(HISTORY_SIZE),historyPalmY=new Float32Array(HISTORY_SIZE),historyTipX=new Float32Array(HISTORY_SIZE),historyTipY=new Float32Array(HISTORY_SIZE),historyTimes=new Float64Array(HISTORY_SIZE);
+function clampNumber(value,min,max,fallback){const number=Number(value);return Number.isFinite(number)?Math.max(min,Math.min(max,number)):fallback}
+function sanitizeGestureSettings(){
+ state.quality=Object.hasOwn(QUALITY_COUNTS,state.quality)?state.quality:"Medium";
+ state.swipeSensitivity=clampNumber(state.swipeSensitivity,.06,.24,.12);
+ state.swipeCooldown=clampNumber(state.swipeCooldown,300,1500,600);
+ state.continuousScroll=typeof state.continuousScroll==="boolean"?state.continuousScroll:true;
+}
+function installGestureSettings(){
+ const grid=document.querySelector("#settings .grid.cols2"),card=document.createElement("div");
+ card.className="card";
+ card.innerHTML='<h2>Gesture Navigation / Performance</h2><label>Particle quality <select id="particleQuality" class="field"><option>Low</option><option>Medium</option><option>High</option></select></label><label>Swipe sensitivity <input id="swipeSensitivity" type="range" min=".06" max=".24" step=".01"><span class="smalltext" id="swipeSensitivityValue"></span></label><label>Swipe cooldown <input id="swipeCooldown" type="range" min="300" max="1500" step="50"><span class="smalltext" id="swipeCooldownValue"></span></label><label class="row"><input id="continuousScroll" type="checkbox"> Continuous pointing scroll at screen edges</label>';
+ grid.appendChild(card);
+ document.getElementById("video").style.transform="scaleX(-1)";
+ document.getElementById("overlay").style.transform="scaleX(-1)";
+}
+function optimizedResize(){
+ const c=document.getElementById("particles"),m=document.getElementById("matrix");
+ dpr=Math.min(devicePixelRatio||1,2);W=innerWidth;H=innerHeight;
+ c.width=W*dpr;c.height=H*dpr;c.style.width=W+"px";c.style.height=H+"px";
+ particleCtx=c.getContext("2d");particleCtx.setTransform(dpr,0,0,dpr,0,0);
+ m.width=W;m.height=H;
+ particleCount=Math.max(1,Math.min(QUALITY_COUNTS[state.quality]||QUALITY_COUNTS.Medium,Math.floor(W*H/700)));
+ particlePositions=new Float32Array(particleCount*2);
+ for(let i=0;i<particleCount;i++){particlePositions[i*2]=Math.random()*W;particlePositions[i*2+1]=Math.random()*H}
+ shapeBuffers=new Array(TEMPLATES.length);
+ for(let t=0;t<TEMPLATES.length;t++){
+  const points=new Float32Array(particleCount*3);
+  for(let i=0;i<particleCount;i++){
+   const point=templatePoint(i,t),offset=i*3;
+   if(t===0){const y=1-2*(i+.5)/particleCount,r=Math.sqrt(1-y*y),a=i*2.399;points[offset]=Math.cos(a)*r;points[offset+1]=y;points[offset+2]=Math.sin(a)*r}
+   else{points[offset]=point[0];points[offset+1]=point[1];points[offset+2]=point[2]}
+  }
+  shapeBuffers[t]=points;
+ }
+ currentQuality=state.quality;
+}
+function optimizedDrawParticles(now){
+ const ctx=particleCtx,points=shapeBuffers[tpl],positions=particlePositions;
+ if(!ctx||!points){requestAnimationFrame(drawParticles);return}
+ ctx.clearRect(0,0,W,H);
+ const color=THEMES[state.theme]||THEMES.Cyber,beatScale=1+beat*.38,scale=Math.min(W,H)*(.19+handOpen*.42)*beatScale,ox=curX*W,oy=curY*H,rot=now*.00018,cos=Math.cos(rot),sin=Math.sin(rot);
+ ctx.fillStyle=color;
+ for(let i=0,j=0;i<particleCount;i++,j+=3){
+  const x=points[j],y=points[j+1],z=points[j+2],xr=x*cos+z*sin,depth=-x*sin+z*cos,pers=1/(1-depth*.24),px=ox+xr*scale*pers,py=oy-y*scale*pers,index=i*2;
+  positions[index]+=(px-positions[index])*.34;positions[index+1]+=(py-positions[index+1])*.34;
+  ctx.globalAlpha=.35+.55*(depth+1)/2;ctx.fillRect(positions[index],positions[index+1],1.3+pers,1.3+pers);
+ }
+ if(tpl===8){
+  ctx.strokeStyle=color;ctx.globalAlpha=.28;ctx.lineWidth=.6;
+  for(let i=0;i<particleCount-18;i+=18){const p=i*2;ctx.beginPath();ctx.moveTo(positions[p],positions[p+1]);ctx.lineTo(positions[p+2],positions[p+3]);ctx.lineTo(positions[p+36],positions[p+37]);ctx.stroke()}
+ }
+ ctx.globalAlpha=1;
+ if(beat>.55&&now-lastGlowUpdate>150){document.documentElement.style.setProperty("--glow",`0 0 ${18+beat*20}px ${color}33`);lastGlowUpdate=now}
+ renderFrames++;
+ if(!renderFpsStart)renderFpsStart=now;
+ if(now-renderFpsStart>=1000){fps=Math.round(renderFrames*1000/(now-renderFpsStart));document.getElementById("fps").textContent=String(fps);renderFrames=0;renderFpsStart=now}
+ requestAnimationFrame(drawParticles);
+}
+function scrollForSwipe(direction){
+ const distance=Math.max(240,innerHeight*.65);
+ window.scrollBy({top:direction*distance,behavior:"smooth"});
+}
+function triggerSwipe(direction){
+ if(direction==="left"){nextSection(-1);if(musicStarted)changeSong(-1)}
+ else if(direction==="right"){nextSection(1);if(musicStarted)changeSong(1)}
+ else scrollForSwipe(direction==="up"?-1:1);
+}
+function optimizedOnResults(r){
+ const c=document.getElementById("overlay"),ctx=overlayCtx||(overlayCtx=c.getContext("2d"));
+ if(!r.image)return;
+ if(c.width!==r.image.width||c.height!==r.image.height){c.width=r.image.width;c.height=r.image.height;overlayCtx=ctx}
+ ctx.clearRect(0,0,c.width,c.height);
+ const list=r.multiHandLandmarks||[];
+ if(!list.length){
+  historyCount=0;continuousScrollDirection=0;swipeArmed=true;settledFrames=0;pinchedPrev=false;fistPrev=false;gesture="IDLE";
+  document.getElementById("gesture").textContent=gesture;document.getElementById("confRead").textContent="Not tracking";
+  document.getElementById("confidence").textContent="confidence: -- · IDLE";document.getElementById("trackingMetric").textContent="IDLE";
+  return;
+ }
+ const L=list[0],palm=dist(L[0],L[9])||.1,cal=Number(document.getElementById("calibration").value)/5,sensitivity=Number(document.getElementById("sensitivity").value)/5;
+ const avg=(dist(L[8],L[0])+dist(L[12],L[0])+dist(L[16],L[0])+dist(L[20],L[0]))/4/palm;
+ const targetOpen=Math.max(.08,Math.min(1,(avg-1)*cal/1.15));
+ handOpen+=(targetOpen-handOpen)*.45;
+ curX=1-L[8].x;curY=L[8].y;lastSeen=performance.now();
+ ctx.strokeStyle=THEMES[state.theme];ctx.lineWidth=3;
+ CONNECTIONS.forEach(([a,b])=>{ctx.beginPath();ctx.moveTo(L[a].x*c.width,L[a].y*c.height);ctx.lineTo(L[b].x*c.width,L[b].y*c.height);ctx.stroke()});
+ ctx.fillStyle="#fff";L.forEach(p=>{ctx.beginPath();ctx.arc(p.x*c.width,p.y*c.height,3,0,6.28);ctx.fill()});
+ let palmX=0,palmY=0;for(const index of [0,5,9,13,17]){palmX+=L[index].x;palmY+=L[index].y}palmX=1-palmX/5;palmY/=5;
+ const now=lastSeen,prev=(historyIndex-1+HISTORY_SIZE)%HISTORY_SIZE,stepX=historyCount?Math.abs(palmX-historyPalmX[prev]):0,stepY=historyCount?Math.abs(palmY-historyPalmY[prev]):0,threshold=state.swipeSensitivity;
+ historyPalmX[historyIndex]=palmX;historyPalmY[historyIndex]=palmY;historyTipX[historyIndex]=curX;historyTipY[historyIndex]=curY;historyTimes[historyIndex]=now;
+ historyIndex=(historyIndex+1)%HISTORY_SIZE;historyCount=Math.min(HISTORY_SIZE,historyCount+1);
+ const pinch=dist(L[4],L[8])/palm<.3/sensitivity,fist=avg<1.38/cal,point=dist(L[8],L[0])>palm*1.65&&dist(L[12],L[0])<palm*1.4,open=avg>2.1/cal;
+ let swipe=null,swipeStrength=0;
+ if(historyCount>=4&&!pinch&&!fist){
+  const span=Math.min(historyCount,5),oldest=(historyIndex-span+HISTORY_SIZE)%HISTORY_SIZE,elapsed=now-historyTimes[oldest],palmDx=palmX-historyPalmX[oldest],palmDy=palmY-historyPalmY[oldest],tipDx=curX-historyTipX[oldest],tipDy=curY-historyTipY[oldest],dx=palmDx*.7+tipDx*.3,dy=palmDy*.7+tipDy*.3,distance=Math.hypot(dx,dy),speed=elapsed>0?distance/(elapsed/1000):0;
+  if(stepX< threshold*.2&&stepY<threshold*.2)settledFrames++;else settledFrames=0;
+  if(settledFrames>=3&&now-lastSwipeAt>=state.swipeCooldown)swipeArmed=true;
+  if(swipeArmed&&elapsed>=60&&distance>=threshold&&speed>=Math.max(.35,threshold*2)){
+   if(Math.abs(dx)>Math.abs(dy)*1.15)swipe=dx<0?"left":"right";
+   else if(Math.abs(dy)>Math.abs(dx)*1.15)swipe=dy<0?"up":"down";
+   if(swipe){swipeArmed=false;settledFrames=0;lastSwipeAt=now;lastSwipeLabel="SWIPE "+swipe.toUpperCase();lastSwipeDisplayUntil=now+450;swipeStrength=Math.min(1,distance/(threshold*2));triggerSwipe(swipe)}
+  }
+ }else if(stepX<threshold*.2&&stepY<threshold*.2)settledFrames++;
+ if(pinch&&!pinchedPrev&&Date.now()-lastGesture>700){
+  nextTemplate();
+  const hit=document.elementFromPoint(curX*innerWidth,curY*innerHeight),target=hit?.closest("button,[role=button],input[type=checkbox],a");
+  if(target)target.click();lastGesture=Date.now();
+ }
+ pinchedPrev=pinch;
+ if(fist&&!fistPrev&&audio&&!audio.paused)audio.pause();fistPrev=fist;
+ continuousScrollDirection=0;
+ if(state.continuousScroll&&point){
+  const fingerUp=L[8].y<L[5].y-.12,fingerDown=L[8].y>L[5].y+.12;
+  if(curY<.1&&fingerUp)continuousScrollDirection=-1;
+  else if(curY>.9&&fingerDown)continuousScrollDirection=1;
+ }
+ if(point||cursorOn){const ccur=document.getElementById("cursor");ccur.classList.add("on");ccur.style.left=curX*innerWidth+"px";ccur.style.top=curY*innerHeight+"px"}
+ let label=swipe?"SWIPE "+swipe.toUpperCase():pinch?"PINCH":fist?"FIST":now<lastSwipeDisplayUntil?lastSwipeLabel:open?"OPEN":point?"POINT":"IDLE";
+ if(list.length>1){handOpen=Math.min(1,dist(list[0][9],list[1][9])*1.5)}
+ const baseConfidence=(r.multiHandedness?.[0]?.score||.85)*100,confidence=Math.round(swipe?baseConfidence*(.65+swipeStrength*.35):baseConfidence);
+ gesture=label;document.getElementById("gesture").textContent=label;
+ document.getElementById("confRead").textContent=confidence+"% · "+label+" · "+list.length+" hand(s)";
+ document.getElementById("confidence").textContent="confidence: "+confidence+"% · "+label;
+ document.getElementById("trackingMetric").textContent="LIVE";
+}
+function optimizedAnimate(now){
+ requestAnimationFrame(animate);
+ const delta=lastUiFrame?Math.min(50,now-lastUiFrame):16;lastUiFrame=now;
+ if(continuousScrollDirection)window.scrollBy(0,continuousScrollDirection*delta*.28);
+ if(now-lastClockUpdate>=1000){drawClock();lastClockUpdate=now}
+ if(now-lastStatusUpdate>=150){drawStatus();lastStatusUpdate=now}
+}
+async function optimizedEnableCamera(){
+ const err=document.getElementById("cameraError");err.textContent="";
+ if(!state.camera){err.textContent="Camera disabled in Settings.";return}
+ if(!navigator.mediaDevices?.getUserMedia){err.textContent="Camera API unavailable. Use HTTPS or localhost in a supported browser.";return}
+ try{
+  if(typeof Hands==="undefined")throw new Error("MediaPipe library could not load (check your internet connection)");
+  stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:"user",width:{ideal:640},height:{ideal:480},frameRate:{ideal:30,max:30}},audio:false});
+  const video=document.getElementById("video");video.srcObject=stream;await video.play();
+  hands=new Hands({locateFile:f=>"https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/"+f});
+  hands.setOptions({maxNumHands:2,modelComplexity:0,minDetectionConfidence:.6,minTrackingConfidence:.5});hands.onResults(onResults);await hands.initialize();
+  handLoop=true;let videoFrames=0;
+  function loop(){
+   if(!handLoop)return;
+   if(!document.hidden&&video.readyState>=2&&++videoFrames%2===0&&!trackingBusy){
+    trackingBusy=true;
+    hands.send({image:video}).catch(e=>{err.textContent="Hand tracking stopped: "+e.message;handLoop=false}).finally(()=>{trackingBusy=false});
+   }
+   requestAnimationFrame(loop);
+  }
+  loop();document.getElementById("cameraBtn").textContent="CAMERA ON";toast("Camera active locally");
+ }catch(e){
+  if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;
+  err.textContent="Camera/tracking failed: "+(e.message||e.name)+". Allow camera access and open this page over HTTPS or localhost.";
+  document.getElementById("cameraBtn").textContent="TRY CAMERA";
+ }
+}
+function optimizedApplySettings(){
+ sanitizeGestureSettings();baseApplySettings();
+ const quality=document.getElementById("particleQuality");if(quality)quality.value=state.quality;
+ const swipe=document.getElementById("swipeSensitivity"),cooldown=document.getElementById("swipeCooldown"),continuous=document.getElementById("continuousScroll");
+ if(swipe){swipe.value=state.swipeSensitivity;document.getElementById("swipeSensitivityValue").textContent=Math.round(state.swipeSensitivity*100)+"% movement"}
+ if(cooldown){cooldown.value=state.swipeCooldown;document.getElementById("swipeCooldownValue").textContent=state.swipeCooldown+" ms"}
+ if(continuous)continuous.checked=state.continuousScroll;
+ if(currentQuality&&currentQuality!==state.quality)optimizedResize();
+}
+function optimizedSaveState(){sanitizeGestureSettings();baseSaveState()}
+state.quality=Object.hasOwn(QUALITY_COUNTS,state.quality)?state.quality:"Medium";
+state.swipeSensitivity=clampNumber(state.swipeSensitivity,.06,.24,.12);
+state.swipeCooldown=clampNumber(state.swipeCooldown,300,1500,600);
+state.continuousScroll=typeof state.continuousScroll==="boolean"?state.continuousScroll:true;
+installGestureSettings();
+applySettings=optimizedApplySettings;saveState=optimizedSaveState;resize=optimizedResize;drawParticles=optimizedDrawParticles;onResults=optimizedOnResults;animate=optimizedAnimate;enableCamera=optimizedEnableCamera;
+stopCamera=function(){baseStopCamera();continuousScrollDirection=0;historyCount=0;gesture="IDLE";document.getElementById("gesture").textContent=gesture;document.getElementById("confRead").textContent="Not tracking";document.getElementById("confidence").textContent="confidence: -- · IDLE";document.getElementById("trackingMetric").textContent="IDLE"};
+for(const id of ["swipeSensitivity","swipeCooldown","continuousScroll"])document.getElementById(id).addEventListener("input",e=>{
+ const control=e.currentTarget;
+ if(control.id==="particleQuality")state.quality=control.value;
+ else if(control.id==="swipeSensitivity")state.swipeSensitivity=Number(control.value);
+ else if(control.id==="swipeCooldown")state.swipeCooldown=Number(control.value);
+ else state.continuousScroll=control.checked;
+ saveState();applySettings();
+});
+document.getElementById("particleQuality").addEventListener("change",e=>{state.quality=e.target.value;saveState();applySettings()});
 init();
 </script>
 </body>
